@@ -47,7 +47,7 @@ detail: the code paths involved, the instruction shapes, and the code caves.
 In the Desktop app, open Konsole and run:
 
 ```sh
-git clone <this repository> ~/flatstream
+git clone https://github.com/koma-cute/deckard-remoteplay-flatstream.git ~/flatstream
 cd ~/flatstream
 ./install.sh local
 ```
