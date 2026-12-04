@@ -35,8 +35,9 @@ else
     SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1)
     on_headset() { "${SSH[@]}" "$HOST" "SUDO='sudo -n'; $1"; }
     # With a terminal here, the steps that need sudo get a tty so it can ask for the
-    # password; without one (called from another script), sudo must not prompt.
-    if [ -t 0 ]; then
+    # password; otherwise (called from another script, output captured) sudo must not
+    # prompt, as nobody would see it.
+    if [ -t 0 ] && [ -t 1 ]; then
         as_root() { "${SSH[@]}" -qt "$HOST" "SUDO=sudo; $1"; }
     else
         as_root() { on_headset "$1"; }
