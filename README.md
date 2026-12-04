@@ -38,7 +38,8 @@ detail: the code paths involved, the instruction shapes, and the code caves.
 - A Steam Frame running SteamOS. `python3` and `git` ship with it.
 - sudo for the `steamos` user. If you've never set a password, run `passwd` in Konsole
   first.
-- To install from a PC instead of on the headset: ssh access to the headset as `steamos`.
+- To install from a PC instead of on the headset: key-based ssh login as `steamos` (see
+  below).
 
 ## Install
 
@@ -54,7 +55,19 @@ cd ~/flatstream
 
 ### From a PC over ssh
 
+The installer connects several times and never asks for an ssh password, so set up key
+login first. On the headset, enable sshd if it isn't running yet:
+
 ```sh
+sudo systemctl enable --now sshd
+```
+
+Then, on the PC, copy your key over (this asks for the `steamos` password once) and make
+sure the key is loaded in your ssh agent:
+
+```sh
+ssh-copy-id steamos@<headset address>
+ssh steamos@<headset address> true   # should not ask for a password
 ./install.sh steamos@<headset address>
 ```
 
