@@ -51,6 +51,22 @@ else
     fi
 fi
 
+# Refuse anything but a Steam Frame (SteamOS on arm64, as steamos, with the arm64 Steam
+# client), e.g. `local` run on a PC, or a host that's a Steam Deck.
+not_frame=$(on_headset '. /etc/os-release 2>/dev/null
+    if [ "${ID:-}" != steamos ] || [ "$(uname -m)" != aarch64 ]; then
+        echo "not SteamOS on arm64 (${PRETTY_NAME:-unknown OS}, $(uname -m))"
+    elif [ "$(id -un)" != steamos ]; then
+        echo "logged in as $(id -un), not steamos"
+    elif [ ! -f ~/.local/share/Steam/steamrtarm64/steamui.so ]; then
+        echo "no arm64 Steam client (~/.local/share/Steam/steamrtarm64/steamui.so)"
+    fi')
+if [ -n "$not_frame" ]; then
+    [ "$HOST" = local ] && where="this machine" || where=$HOST
+    echo "$where is not a Steam Frame: $not_frame" >&2
+    exit 2
+fi
+
 if [ "$ACTION" = uninstall ]; then
     as_root 'set -e
         if [ -f /etc/systemd/system/flatstream.service ]; then

@@ -76,9 +76,11 @@ in your ssh agent, and passwordless sudo on the headset.
 | `/etc/systemd/system/flatstream.service` | the watch service, enabled at boot |
 | `~/.local/share/applications/flatstream-toggle.desktop` | the "Toggle flat stream" launcher |
 
-The installer is idempotent, keeps the current mode, and never restarts Steam. It exits 0 when
-everything applied, 3 when a patch needs porting (the others still apply), and anything else
-on failure.
+The installer is idempotent, keeps the current mode, and never restarts Steam. It first checks
+that the target is a Steam Frame (SteamOS on arm64, user `steamos`, the arm64 Steam client)
+and changes nothing otherwise. It exits 0 when everything applied, 3 when a patch needs
+porting (the others still apply), 2 when the target isn't a Steam Frame, and anything else on
+failure.
 
 ## Usage
 
