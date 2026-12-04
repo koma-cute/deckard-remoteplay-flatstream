@@ -17,9 +17,12 @@ selection paths (game process / desktop only) begin with the same gate:
                                 ; desktop path: cbz w0 -> block starting with bl hwcheck
 
 Each first cbz becomes an unconditional b to the same target, so the selector behaves as
-if VR mode were off and falls through to game/desktop capture. The sites are found by that
-instruction shape (not by fixed offsets), so builds that only move code keep working.
-`check` exits 3 when the shape isn't found exactly once per path: re-do the RE.
+if VR mode were off and falls through to game/desktop capture.
+
+Porting: every patch site is found by instruction shape (not by fixed offsets), so builds
+that only move code keep working. The three patches (flat, cursor, encoder) are found and
+applied independently: one whose shape isn't found exactly once is reported NEEDS-PORT
+(`check` exits 3) and skipped, and the others still apply.
 
 Patches the live `steam` process through /proc/<pid>/mem; nothing on disk changes and a
 Steam restart starts stock. `watch` (the root systemd service) keeps every Steam process in
@@ -55,6 +58,7 @@ keyboard-focus connector (black with an X cursor) until something is focused.
 usage: flatstream status | on | off | toggle   (as steamos)
        flatstream check [steamui.so]           (any user)
        flatstream watch                        (root, the service)
+       flatstream restore                      (root, service stopped: unpatch Steam)
 """
 import hashlib
 import json
@@ -65,7 +69,7 @@ import sys
 import time
 
 STATE_DIR = '/var/opt/flatstream'
-CACHE = f'{STATE_DIR}/sites.json'    # sha256 -> {"gates"|"always": [[vaddr, original, patched], ...]}
+CACHE = f'{STATE_DIR}/sites.json'    # {"finder": sha256 of this file, "builds": {steamui sha256: groups}}
 OFF_FLAG = f'{STATE_DIR}/mode/off'   # present = mode off (stock VR view); mode/ is steamos's
 STATUS = '/run/flatstream/status'    # "<on|off> <patched|stock|no-steam|error> detail"
 STEAMUI = '/home/steamos/.local/share/Steam/steamrtarm64/steamui.so'
@@ -124,7 +128,7 @@ def word_regex(value, mask):
     return re.compile(b'(?=' + b''.join(parts) + b')', re.DOTALL)
 
 
-def find_sites(data):
+def find_flat_sites(data):
     """Return [(vaddr, original, patched), ...] for the two gates, file offset == vaddr
     (steamui.so's first PT_LOAD maps offset 0 at vaddr 0, checked by caller)."""
     w = lambda a: struct.unpack_from('<I', data, a)[0]
@@ -209,7 +213,7 @@ ENCODER_CAVE = bytes.fromhex(
 ENCODER_TEARDOWN_INDEX, ENCODER_FD_INDEX, ENCODER_IOCTL_INDEX = 4, 19, 23
 REINIT_LOG = b'CGameStreamVideoStageV4L2: Reinitializing %dx%d'
 MOV_W3_9 = 0x52800123             # mov w3, #9 (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-GROUPS = ('cursor', 'encoder', 'gates')   # live() order; cursor/encoder in every mode
+GROUPS = ('flat', 'cursor', 'encoder')   # independent; flat follows the mode, the fixes are always on
 
 
 def bl_to(src, dst):
@@ -320,17 +324,34 @@ def find_encoder_sites(data, cave):
     return cave_sites(cave, code, site, w(site))
 
 
-def find_fix_sites(data, load_end):
-    """The cursor and encoder fixes, caves back to back in the padding after the first
-    PT_LOAD (`load_end`, file offset == vaddr)."""
-    align = lambda a: (a + 15) & ~15
-    cursor_cave = align(load_end)
-    encoder_cave = align(cursor_cave + len(CURSOR_CAVE))
-    end = encoder_cave + len(ENCODER_CAVE)
-    if end > (load_end + 0xFFF) & ~0xFFF or any(data[load_end:end]):
-        raise NeedsPort(f'no zero padding for the caves at {load_end:#x}-{end:#x}')
-    return {'cursor': find_cursor_sites(data, cursor_cave),
-            'encoder': find_encoder_sites(data, encoder_cave)}
+def padding(data, load_end, cave, size):
+    """`cave`, if [cave, cave + size) is zero padding in the first PT_LOAD's last page."""
+    if cave + size > (load_end + 0xFFF) & ~0xFFF or any(data[cave:cave + size]):
+        raise NeedsPort(f'no zero padding for a {size:#x}-byte cave at {cave:#x}')
+    return cave
+
+
+def find_groups(data):
+    """{group: [(vaddr, original, patched), ...], or the NEEDS-PORT reason as a string}.
+    The fixes' caves sit back to back after the first PT_LOAD at fixed positions, so one
+    group's result never moves another's."""
+    load_end = check_elf(data)
+    cursor_cave = (load_end + 15) & ~15
+    encoder_cave = (cursor_cave + len(CURSOR_CAVE) + 15) & ~15
+    finders = {
+        'flat': lambda: find_flat_sites(data),
+        'cursor': lambda: find_cursor_sites(
+            data, padding(data, load_end, cursor_cave, len(CURSOR_CAVE))),
+        'encoder': lambda: find_encoder_sites(
+            data, padding(data, load_end, encoder_cave, len(ENCODER_CAVE))),
+    }
+    out = {}
+    for group, find in finders.items():
+        try:
+            out[group] = find()
+        except NeedsPort as e:
+            out[group] = str(e)
+    return out
 
 
 def check_elf(data):
@@ -350,15 +371,19 @@ def check_elf(data):
 
 
 def sites_for(path):
+    """(sha256, groups) for a steamui.so. Cached per build, and dropped whenever this file
+    changes, so a ported finder takes effect on install."""
     data = open(path, 'rb').read()
     sha = hashlib.sha256(data).hexdigest()
+    finder = hashlib.sha256(open(__file__, 'rb').read()).hexdigest()
     try:
         cache = json.load(open(CACHE))
     except (OSError, ValueError):
-        cache = {}
-    if not isinstance(cache.get(sha), dict) or tuple(sorted(cache[sha])) != tuple(sorted(GROUPS)):
-        load_end = check_elf(data)
-        cache[sha] = {'gates': find_sites(data), **find_fix_sites(data, load_end)}
+        cache = None
+    if not isinstance(cache, dict) or cache.get('finder') != finder:
+        cache = {'finder': finder, 'builds': {}}
+    if sha not in cache['builds']:
+        cache['builds'][sha] = find_groups(data)
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
             with open(CACHE + '.new', 'w') as f:
@@ -366,7 +391,7 @@ def sites_for(path):
             os.replace(CACHE + '.new', CACHE)
         except OSError:
             pass   # `check` as a user: no cache, still fine
-    return sha, cache[sha]
+    return sha, cache['builds'][sha]
 
 
 # --- live process ------------------------------------------------------------------------
@@ -395,36 +420,47 @@ def starttime(pid):
         return None
 
 
-def live(proc, want):
-    """want True = patch gates, False = original gates, None = only read. The cursor and
-    encoder fixes are applied in either mode, each cave before its hook. Returns
-    [(name, state)]."""
+def live(proc, flat, fixes):
+    """Bring each group in the live Steam to its wanted state: `flat` for the flat gates,
+    `fixes` for cursor and encoder (True patched, False original, None only read).
+    Returns [(group, state, reason)], state patched | stock | partial | needs-port | error.
+    A group's words are all checked before any is written; caves go in before their hook
+    and come out after it."""
     pid, _, base, path = proc
-    _, sites = sites_for(path)
+    _, groups = sites_for(path)
     out = []
     with open(f'/proc/{pid}/mem', 'r+b', buffering=0) as mem:
+        def word(va):
+            mem.seek(base + va)
+            return struct.unpack('<I', mem.read(4))[0]
         for group in GROUPS:
-            on = want if group == 'gates' or want is None else True
-            states = []
-            for va, orig, new in sites[group]:
-                mem.seek(base + va)
-                cur, = struct.unpack('<I', mem.read(4))
-                if cur not in (orig, new):
-                    raise NeedsPort(f'{va:#x}: live word {cur:#010x} is neither {orig:#010x} nor {new:#010x}')
-                if on is not None and cur != (new if on else orig):
-                    mem.seek(base + va)
-                    mem.write(struct.pack('<I', new if on else orig))
-                    cur = new if on else orig
-                states.append((f'{va:#x}', 'patched' if cur == new else 'stock'))
-            if group != 'gates':   # one entry for the whole cave + hook
-                st = {s for _, s in states}
-                states = [(group, st.pop() if len(st) == 1 else 'partial')]
-            out += states
+            sites = groups[group]
+            if isinstance(sites, str):
+                out.append((group, 'needs-port', sites))
+                continue
+            want = flat if group == 'flat' else fixes
+            cur = [word(va) for va, _, _ in sites]
+            bad = [f'{va:#x} is {c:#010x}, not {o:#010x} or {n:#010x}'
+                   for (va, o, n), c in zip(sites, cur) if c not in (o, n)]
+            if bad:
+                out.append((group, 'error', f'live word {bad[0]}'))
+                continue
+            if want is not None:
+                for va, o, n in (sites if want else reversed(sites)):
+                    if word(va) != (n if want else o):
+                        mem.seek(base + va)
+                        mem.write(struct.pack('<I', n if want else o))
+                cur = [n if want else o for _, o, n in sites]
+            st = {'patched' if c == n else 'stock' for (_, _, n), c in zip(sites, cur)}
+            out.append((group, st.pop() if len(st) == 1 else 'partial', ''))
     return out
 
 
 def fmt(states):
-    return ' '.join(f'{name}={s}' for name, s in states)
+    """'flat=patched cursor=patched encoder=needs-port | encoder: <reason>'"""
+    line = ' '.join(f'{group}={state}' for group, state, _ in states)
+    reasons = '; '.join(f'{group}: {reason}' for group, _, reason in states if reason)
+    return f'{line} | {reasons}' if reasons else line
 
 
 def mode_on():
@@ -452,11 +488,14 @@ def cmd_status():
 
 def cmd_set(on):
     """Set the mode and wait for the service to apply it. Returns (ok, status line)."""
-    if on:
-        if os.path.exists(OFF_FLAG):
-            os.unlink(OFF_FLAG)
-    else:
-        open(OFF_FLAG, 'w').close()
+    try:
+        if on:
+            if os.path.exists(OFF_FLAG):
+                os.unlink(OFF_FLAG)
+        else:
+            open(OFF_FLAG, 'w').close()
+    except OSError as e:
+        return False, f'cannot set the mode ({e}): run as steamos'
     word = 'on' if on else 'off'
     for _ in range(int(3 * POLL_S / 0.2)):
         st = read_status()
@@ -493,12 +532,28 @@ def cmd_toggle():
 
 
 def cmd_check(path):
-    sha, sites = sites_for(path)
-    out = [' '.join(f'{va:#x}:{o:08x}->{n:08x}' for va, o, n in sites['gates'])]
-    for group in GROUPS[:-1]:
-        *cave, (hva, ho, hn) = sites[group]
-        out.append(f'{group} {hva:#x}:{ho:08x}->{hn:08x} cave {cave[0][0]:#x}+{4 * len(cave):#x}')
+    sha, groups = sites_for(path)
+    out, broken = [], []
+    for group in GROUPS:
+        sites = groups[group]
+        if isinstance(sites, str):
+            out.append(f'{group} NEEDS-PORT')
+            broken.append(f'{group}: {sites}')
+        elif group == 'flat':
+            out.append('flat ' + ' '.join(f'{va:#x}:{o:08x}->{n:08x}' for va, o, n in sites))
+        else:
+            *cave, (hva, ho, hn) = sites
+            out.append(f'{group} {hva:#x}:{ho:08x}->{hn:08x} cave {cave[0][0]:#x}+{4 * len(cave):#x}')
     print(f'{path}: {sha[:8]} ' + ' '.join(out))
+    if broken:
+        raise NeedsPort('; '.join(broken))
+
+
+def cmd_restore():
+    """Put the running Steam back to stock, for uninstalling (stop the service first, or it
+    patches Steam again)."""
+    proc = find_steam()
+    print(f'pid {proc[0]} {fmt(live(proc, False, False))}' if proc else 'no-steam')
 
 
 def cmd_watch():
@@ -511,19 +566,23 @@ def cmd_watch():
             key = proc[:2] if proc else None
             applied = None
         word = 'on' if want else 'off'
+        healthy = True
         if proc is None:
             st = f'{word} no-steam'
-        elif want != applied:
+        elif want != applied:   # a failed group is not retried until the mode or process changes
             try:
-                states = live(proc, want)
-                st = f"{word} {'patched' if want else 'stock'} pid {proc[0]} {fmt(states)}"
-            except (NeedsPort, OSError) as e:   # not retried until the mode or process changes
-                st = f'{word} error pid {proc[0]} NOT applied: {e}'
+                states = live(proc, want, True)
+                flat = states[GROUPS.index('flat')][1]
+                head = flat if flat == ('patched' if want else 'stock') else 'error'
+                healthy = all(s in ('patched', 'stock') for _, s, _ in states)
+                st = f'{word} {head} pid {proc[0]} {fmt(states)}'
+            except (NeedsPort, OSError) as e:
+                st, healthy = f'{word} error pid {proc[0]} NOT applied: {e}', False
             applied = want
         else:
             st = last
         if st != last:
-            print(st, file=sys.stderr if ' error ' in st else sys.stdout, flush=True)
+            print(st, file=sys.stdout if healthy else sys.stderr, flush=True)
             write_status(st)
             last = st
         time.sleep(POLL_S)
@@ -544,6 +603,8 @@ def main():
             cmd_check(args[0] if args else STEAMUI)
         elif cmd == 'watch':
             cmd_watch()
+        elif cmd == 'restore':
+            cmd_restore()
         else:
             sys.exit('usage' + __doc__.rsplit('usage', 1)[1])
     except NeedsPort as e:
