@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Install flatstream on the headset: the patcher in /var/opt/flatstream, its watch service,
 # the steamos-owned mode dir and the "Toggle flat stream" launcher, then check that the
 # installed steamui.so still has the patch sites. Idempotent; keeps the on/off mode; never
@@ -18,7 +19,7 @@ ACTION=install
 case "${1:-}" in
     --status) ACTION=status; shift ;;
     --uninstall) ACTION=uninstall; shift ;;
-    -h | --help) sed -n '7,15p' "$0" | cut -c3-; exit 0 ;;
+    -h | --help) sed -n '8,16p' "$0" | cut -c3-; exit 0 ;;
     -*) echo "unknown option $1 (try --help)" >&2; exit 2 ;;
 esac
 HOST=${1:-frame}

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """flatstream: make Steam Remote Play on the Steam Frame stream the flat game/desktop
 capture (gamescope's PipeWire node) instead of the VR Headset View.
 
