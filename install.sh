@@ -50,7 +50,7 @@ if [ "$ACTION" = uninstall ]; then
             $SUDO systemctl disable --now flatstream.service
         fi
         if [ -x /var/opt/flatstream/flatstream ]; then
-            echo "restore: $($SUDO /var/opt/flatstream/flatstream restore 2>&1)" || true
+            echo "restore: $($SUDO /var/opt/flatstream/flatstream restore 2>&1)"
         fi
         $SUDO rm -f /etc/systemd/system/flatstream.service
         $SUDO systemctl daemon-reload
@@ -78,9 +78,9 @@ if [ "$ACTION" = install ]; then
         ! command -v update-desktop-database >/dev/null || update-desktop-database ~/.local/share/applications
         if [ -n "$changed" ]; then
             $SUDO systemctl daemon-reload
-            $SUDO systemctl enable flatstream.service
             $SUDO systemctl restart flatstream.service
         fi
+        $SUDO systemctl enable -q --now flatstream.service
         systemctl is-active -q flatstream.service || { echo "flatstream.service not active"; exit 1; }
         for _ in $(seq 25); do [ -s /run/flatstream/status ] && break; sleep 0.2; done' || rc=$?
     [ "$HOST" = local ] || on_headset 'rm -r ~/.flatstream-deploy'
