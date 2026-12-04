@@ -25,11 +25,12 @@ that only move code keep working. The three patches (flat, cursor, encoder) are 
 applied independently: one whose shape isn't found exactly once is reported NEEDS-PORT
 (`check` exits 3) and skipped, and the others still apply.
 
-Patches the live `steam` process through /proc/<pid>/mem; nothing on disk changes and a
-Steam restart starts stock. `watch` (the root systemd service) keeps every Steam process in
-the chosen mode, checking every POLL_S seconds. The mode is a flag file in a directory the
-steamos user owns, so `on`/`off`/`toggle` need no sudo; they wait for the service to report
-the change in its status file. A mode change affects the next stream start.
+Patches the live `steam` process through /proc/<pid>/mem. Nothing on disk changes, so each
+new Steam process (restart, reboot, client update) starts stock until `watch` (the root
+systemd service) patches it too: it checks every POLL_S seconds and keeps every Steam
+process in the chosen mode. The mode is a flag file in a directory the steamos user owns, so
+`on`/`off`/`toggle` need no sudo; they wait for the service to report the change in its
+status file. A mode change affects the next stream start.
 
 Cursor fix (always applied, whatever the mode): Remote Play sends the cursor of the X
 display Steam associates with the focused window. On a gamescope focus change to an app,
