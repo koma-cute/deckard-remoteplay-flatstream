@@ -32,10 +32,22 @@ display Steam associates with the focused window. On a gamescope focus change to
 Steam's X event pump (0xe08a48) records the window as living on the *last* Xwayland (:1,
 where games run). The Frame's Desktop app runs KWin on Steam's own :0, so Steam streamed
 :1's idle X cursor instead of KDE's. The load of that last display entry becomes a call to
-a small cave in the zero padding after the first PT_LOAD (same page, already mapped r-x):
-it tries the displays from last to first and takes the first one where
-XGetWindowAttributes finds the window (Steam's ignore-all X error handler is installed
-for the pump), else the last one as before. Games on :1 resolve exactly as stock.
+the cursor-fix cave (see Caves): it tries the displays from last to first and takes the
+first one where XGetWindowAttributes finds the window (Steam's ignore-all X error handler
+is installed for the pump), else the last one as before. Games on :1 resolve exactly as
+stock.
+
+Encoder fix (always applied): when the capture size changes mid-stream (a popup, splash
+or a game window of another size gets focus), CGameStreamVideoStageV4L2's reinit
+(0xe214b0) tears the encoder down with STREAMOFF + munmap only, then VIDIOC_S_FMT at the
+new size. The iris encoder still has buffers allocated, so S_FMT fails with EBUSY, Steam
+marks V4L2 as failed for the rest of the streaming session and falls back to libx264
+(~20 ms encode instead of hardware). The reinit's call to that teardown becomes a call to
+the encoder-fix cave, which runs the teardown and then VIDIOC_REQBUFS(count 0) on the
+output and capture queues, which frees the buffers so S_FMT works.
+
+Caves: the fixes' new code goes in the zero padding after the first PT_LOAD, inside its
+last page, which is already mapped r-x. Each cave is written before the branch to it.
 
 Caveat: with no game window focused, gamescope captures the empty focus of the headset's
 keyboard-focus connector (black with an X cursor) until something is focused.
@@ -162,7 +174,7 @@ def find_sites(data):
     return [(s['site'], w(s['site']), branch(s['site'], s['target'])) for s in (g, desk[0])]
 
 
-# The cave, origin-independent except the bl at CAVE_XGWA_INDEX (filled in per build).
+# Cursor cave, origin-independent except the bl at CURSOR_XGWA_INDEX (filled in per build).
 # In: x1 = &window (map key), x4/w4 = displays count - 1, x5 = displays array (pointers to
 # entries whose first field is the Display*). Out: x4 = chosen entry; x0-x3 preserved.
 #   stp x29,x30,[sp,#-0xf0]!; mov x29,sp; stp x0,x1,[sp,#0x10]; stp x2,x3,[sp,#0x20]
@@ -172,14 +184,32 @@ def find_sites(data):
 #   bl XGetWindowAttributes; cbnz w0,done; sub x20,x20,#1; tbz x20,#63,loop
 #   ldr x22,[x19,x23,lsl #3]
 # done: mov x4,x22; restore x0-x3, x19-x23; ldp x29,x30,[sp],#0xf0; ret
-CAVE_CODE = bytes.fromhex(
+CURSOR_CAVE = bytes.fromhex(
     'fd7bb1a9fd030091e00701a9e20f02a9f35303a9f55b04a9f72b00f9f30305aa947c4093f70314aa'
     '350040f9767a74f8c00240f9e10315aae2830191' '1f2003d5' '80000035940600d134ffffb6'
     '767a77f8e40316aae00741a9e20f42a9f35343a9f55b44a9f72b40f9fd7bcfa8c0035fd6')
-CAVE_XGWA_INDEX = 15
+CURSOR_XGWA_INDEX = 15
 LDR_X4_X5_W4_SXTW3 = 0xF864D8A4   # ldr x4, [x5, w4, sxtw #3]   (displays[count - 1])
 SUB_W4_W4_1 = 0x51000484
 MOV_W3_1 = 0x52800023
+
+# Replaces the reinit's `bl teardown` (x0 = the V4L2 stage). Placeholders (nop) per build:
+# ENCODER_TEARDOWN_INDEX = bl teardown, ENCODER_FD_INDEX = ldr w0,[x19,#fd],
+# ENCODER_IOCTL_INDEX = bl ioctl.
+#   stp x29,x30,[sp,#-0x20]!; mov x29,sp; str x19,[sp,#0x10]; mov x19,x0; bl teardown
+#   mov w1,#10 (OUTPUT_MPLANE); bl reqbufs0; mov w1,#9 (CAPTURE_MPLANE); bl reqbufs0
+#   ldr x19,[sp,#0x10]; ldp x29,x30,[sp],#0x20; ret
+# reqbufs0: stp x29,x30,[sp,#-0x30]!; mov x29,sp; zero struct v4l2_requestbuffers at sp+0x10
+#   (count 0); type = w1; memory = 1 (MMAP); ioctl(fd, VIDIOC_REQBUFS, sp+0x10)
+#   ldp x29,x30,[sp],#0x30; ret
+ENCODER_CAVE = bytes.fromhex(
+    'fd7bbea9fd030091f30b00f9f30300aa' '1f2003d5' '41018052060000942101805204000094'
+    'f30b40f9fd7bc2a8c0035fd6fd7bbda9fd030091ff7f01a9ff2300b9e11700b921008052e11b00b9'
+    '1f2003d5' '01c18ad28102b8f2e2430091' '1f2003d5' 'fd7bc3a8c0035fd6')
+ENCODER_TEARDOWN_INDEX, ENCODER_FD_INDEX, ENCODER_IOCTL_INDEX = 4, 19, 23
+REINIT_LOG = b'CGameStreamVideoStageV4L2: Reinitializing %dx%d'
+MOV_W3_9 = 0x52800123             # mov w3, #9 (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+GROUPS = ('cursor', 'encoder', 'gates')   # live() order; cursor/encoder in every mode
 
 
 def bl_to(src, dst):
@@ -217,9 +247,13 @@ def plt_stub(data, name):
     raise NeedsPort(f'no .plt stub for {name}')
 
 
-def find_cursor_sites(data, load_end):
-    """Sites for the cursor fix: the cave words (original 0), then the hook. `load_end` is
-    the end of the first PT_LOAD (file offset == vaddr)."""
+def cave_sites(cave, code, hook, orig):
+    """Cave words (original 0) first, then the hook word branching to the cave."""
+    words = struct.unpack(f'<{len(code) // 4}I', code)
+    return [(cave + 4 * i, 0, v) for i, v in enumerate(words)] + [(hook, orig, bl_to(hook, cave))]
+
+
+def find_cursor_sites(data, cave):
     w = lambda a: struct.unpack_from('<I', data, a)[0]
     hooks = []
     for m in re.finditer(re.escape(struct.pack('<I', LDR_X4_X5_W4_SXTW3)), data):
@@ -245,15 +279,58 @@ def find_cursor_sites(data, load_end):
         hooks.append(p)
     if len(hooks) != 1:
         raise NeedsPort(f'focus display insert found {len(hooks)} times, want 1')
-    cave = (load_end + 15) & ~15
-    if cave + len(CAVE_CODE) > (load_end + 0xFFF) & ~0xFFF or any(data[cave:cave + len(CAVE_CODE)]):
-        raise NeedsPort(f'no zero padding for the cave at {cave:#x}')
-    code = bytearray(CAVE_CODE)
-    struct.pack_into('<I', code, 4 * CAVE_XGWA_INDEX,
-                     bl_to(cave + 4 * CAVE_XGWA_INDEX, plt_stub(data, 'XGetWindowAttributes')))
-    words = struct.unpack(f'<{len(code) // 4}I', code)
-    return [(cave + 4 * i, 0, v) for i, v in enumerate(words)] + \
-        [(hooks[0], LDR_X4_X5_W4_SXTW3, bl_to(hooks[0], cave))]
+    code = bytearray(CURSOR_CAVE)
+    struct.pack_into('<I', code, 4 * CURSOR_XGWA_INDEX,
+                     bl_to(cave + 4 * CURSOR_XGWA_INDEX, plt_stub(data, 'XGetWindowAttributes')))
+    return cave_sites(cave, code, hooks[0], LDR_X4_X5_W4_SXTW3)
+
+
+def find_encoder_sites(data, cave):
+    w = lambda a: struct.unpack_from('<I', data, a)[0]
+    s = data.find(REINIT_LOG)
+    if s < 0 or data.find(REINIT_LOG, s + 1) >= 0:
+        raise NeedsPort('V4L2 reinit log string not found exactly once')
+    refs = []   # adrp x0, page(s); add x0, x0, #lo12(s)
+    for m in re.finditer(re.escape(struct.pack('<I', 0x91000000 | (s & 0xFFF) << 10)), data):
+        p = m.start()
+        adrp = w(p - 4) if p % 4 == 0 and p >= 4 else 0
+        if adrp & 0x9F00001F != 0x90000000:
+            continue
+        imm = ((adrp >> 5) & 0x7FFFF) << 2 | (adrp >> 29) & 3
+        if ((p - 4) & ~0xFFF) + ((imm - (1 << 21) if imm & (1 << 20) else imm) << 12) == s & ~0xFFF:
+            refs.append(p - 4)
+    if len(refs) != 1:
+        raise NeedsPort(f'V4L2 reinit log referenced {len(refs)} times, want 1')
+    # The teardown call is the only bl in the 12 instructions before the log's adrp.
+    calls = [p for p in range(refs[0] - 48, refs[0], 4) if bl(w(p)) is not None]
+    if len(calls) != 1:
+        raise NeedsPort(f'{len(calls)} calls before the V4L2 reinit log, want 1 (teardown)')
+    site = calls[0]
+    teardown = site + bl(w(site))
+    # Teardown: ldr w0,[xThis,#fd] ... mov w3,#9 ... ioctl(VIDIOC_STREAMOFF) -> fd offset
+    fds = [((w(a) >> 10) & 0xFFF) * 4 for a in range(teardown, teardown + 256, 4)
+           if w(a) & 0xFFC0001F == 0xB9400000 and MOV_W3_9 in (w(a + 4), w(a + 8), w(a + 12))]
+    if len(set(fds)) != 1:
+        raise NeedsPort(f'V4L2 fd offset in teardown {teardown:#x}: {fds}')
+    code = bytearray(ENCODER_CAVE)
+    put = lambda i, v: struct.pack_into('<I', code, 4 * i, v)
+    put(ENCODER_TEARDOWN_INDEX, bl_to(cave + 4 * ENCODER_TEARDOWN_INDEX, teardown))
+    put(ENCODER_FD_INDEX, 0xB9400000 | (fds[0] // 4) << 10 | 19 << 5)   # ldr w0, [x19, #fd]
+    put(ENCODER_IOCTL_INDEX, bl_to(cave + 4 * ENCODER_IOCTL_INDEX, plt_stub(data, 'ioctl')))
+    return cave_sites(cave, code, site, w(site))
+
+
+def find_fix_sites(data, load_end):
+    """The cursor and encoder fixes, caves back to back in the padding after the first
+    PT_LOAD (`load_end`, file offset == vaddr)."""
+    align = lambda a: (a + 15) & ~15
+    cursor_cave = align(load_end)
+    encoder_cave = align(cursor_cave + len(CURSOR_CAVE))
+    end = encoder_cave + len(ENCODER_CAVE)
+    if end > (load_end + 0xFFF) & ~0xFFF or any(data[load_end:end]):
+        raise NeedsPort(f'no zero padding for the caves at {load_end:#x}-{end:#x}')
+    return {'cursor': find_cursor_sites(data, cursor_cave),
+            'encoder': find_encoder_sites(data, encoder_cave)}
 
 
 def check_elf(data):
@@ -279,9 +356,9 @@ def sites_for(path):
         cache = json.load(open(CACHE))
     except (OSError, ValueError):
         cache = {}
-    if not isinstance(cache.get(sha), dict):
+    if not isinstance(cache.get(sha), dict) or tuple(sorted(cache[sha])) != tuple(sorted(GROUPS)):
         load_end = check_elf(data)
-        cache[sha] = {'gates': find_sites(data), 'always': find_cursor_sites(data, load_end)}
+        cache[sha] = {'gates': find_sites(data), **find_fix_sites(data, load_end)}
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
             with open(CACHE + '.new', 'w') as f:
@@ -319,13 +396,15 @@ def starttime(pid):
 
 
 def live(proc, want):
-    """want True = patch gates, False = original gates, None = only read. The cursor fix
-    ('always') is applied in either mode, cave before hook. Returns [(name, state)]."""
+    """want True = patch gates, False = original gates, None = only read. The cursor and
+    encoder fixes are applied in either mode, each cave before its hook. Returns
+    [(name, state)]."""
     pid, _, base, path = proc
     _, sites = sites_for(path)
     out = []
     with open(f'/proc/{pid}/mem', 'r+b', buffering=0) as mem:
-        for group, on in (('always', None if want is None else True), ('gates', want)):
+        for group in GROUPS:
+            on = want if group == 'gates' or want is None else True
             states = []
             for va, orig, new in sites[group]:
                 mem.seek(base + va)
@@ -337,9 +416,9 @@ def live(proc, want):
                     mem.write(struct.pack('<I', new if on else orig))
                     cur = new if on else orig
                 states.append((f'{va:#x}', 'patched' if cur == new else 'stock'))
-            if group == 'always':   # one entry for the whole cave + hook
+            if group != 'gates':   # one entry for the whole cave + hook
                 st = {s for _, s in states}
-                states = [('cursor', st.pop() if len(st) == 1 else 'partial')]
+                states = [(group, st.pop() if len(st) == 1 else 'partial')]
             out += states
     return out
 
@@ -415,9 +494,11 @@ def cmd_toggle():
 
 def cmd_check(path):
     sha, sites = sites_for(path)
-    gates = ' '.join(f'{va:#x}:{o:08x}->{n:08x}' for va, o, n in sites['gates'])
-    *cave, (hva, ho, hn) = sites['always']
-    print(f'{path}: {sha[:8]} {gates} cursor {hva:#x}:{ho:08x}->{hn:08x} cave {cave[0][0]:#x}+{4 * len(cave):#x}')
+    out = [' '.join(f'{va:#x}:{o:08x}->{n:08x}' for va, o, n in sites['gates'])]
+    for group in GROUPS[:-1]:
+        *cave, (hva, ho, hn) = sites[group]
+        out.append(f'{group} {hva:#x}:{ho:08x}->{hn:08x} cave {cave[0][0]:#x}+{4 * len(cave):#x}')
+    print(f'{path}: {sha[:8]} ' + ' '.join(out))
 
 
 def cmd_watch():
