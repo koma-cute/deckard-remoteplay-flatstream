@@ -163,6 +163,14 @@ These came up with the original Steam Link box. They are Link-side, not flatstre
   interrupt load; use 1000 Hz or less. Lowering the stream quality (Balanced instead of
   Beautiful) helps as well.
 
+## Development
+
+The finder tests run anywhere with Python 3.8 or later and need no headset:
+
+```sh
+python3 -m unittest discover tests
+```
+
 ## License
 
 [GPL-3.0-or-later](LICENSE).
