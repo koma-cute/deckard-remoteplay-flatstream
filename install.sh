@@ -8,7 +8,8 @@
 # Usage:  ./install.sh [--status | --uninstall] [host]
 #   host     "local" runs it on the headset itself, as the steamos user.
 #            Anything else is an ssh destination (default "frame"), logging in as steamos.
-#            sudo asks for the steamos password when run from a terminal.
+#            From a terminal, ssh and sudo on the headset may each ask for the steamos
+#            password, once; otherwise both must work without one.
 #   --status     check the patch sites and show the mode and what the service applied.
 #   --uninstall  stop the service, put the running Steam back to stock and remove
 #                everything this installed.
@@ -19,7 +20,7 @@ ACTION=install
 case "${1:-}" in
     --status) ACTION=status; shift ;;
     --uninstall) ACTION=uninstall; shift ;;
-    -h | --help) sed -n '8,16p' "$0" | cut -c3-; exit 0 ;;
+    -h | --help) sed -n '8,17p' "$0" | cut -c3-; exit 0 ;;
     -*) echo "unknown option $1 (try --help)" >&2; exit 2 ;;
 esac
 HOST=${1:-frame}
@@ -32,13 +33,19 @@ if [ "$HOST" = local ]; then
     as_root() { on_headset "$1"; }
 else
     SRC='~/.flatstream-deploy'
-    SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1)
-    on_headset() { "${SSH[@]}" "$HOST" "SUDO='sudo -n'; $1"; }
-    # With a terminal here, the steps that need sudo get a tty so it can ask for the
-    # password; otherwise (called from another script, output captured) sudo must not
-    # prompt, as nobody would see it.
-    if [ -t 0 ] && [ -t 1 ]; then
-        as_root() { "${SSH[@]}" -qt "$HOST" "SUDO=sudo; $1"; }
+    # With a terminal here, ssh may ask for the password and the steps that need sudo get a
+    # tty so it can ask too. Otherwise (called from another script, output captured)
+    # nothing may prompt, as nobody would see it.
+    if [ -t 0 ] && [ -t 1 ]; then INTERACTIVE=1; else INTERACTIVE=; fi
+    # One connection, authenticated once; every ssh and scp below reuses it.
+    MUX=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/flatstream-ssh.XXXXXX")
+    OPTS=(-o ConnectTimeout=5 -o ConnectionAttempts=1 -o ControlPath="$MUX/%C")
+    [ -n "$INTERACTIVE" ] || OPTS+=(-o BatchMode=yes)
+    trap 'ssh "${OPTS[@]}" -O exit "$HOST" 2>/dev/null; rm -rf "$MUX"' EXIT
+    ssh "${OPTS[@]}" -o ControlMaster=yes -fN "$HOST"
+    on_headset() { ssh "${OPTS[@]}" "$HOST" "SUDO='sudo -n'; $1"; }
+    if [ -n "$INTERACTIVE" ]; then
+        as_root() { ssh "${OPTS[@]}" -qt "$HOST" "SUDO=sudo; $1"; }
     else
         as_root() { on_headset "$1"; }
     fi
@@ -65,7 +72,7 @@ rc=0
 if [ "$ACTION" = install ]; then
     if [ "$HOST" != local ]; then
         on_headset "mkdir -p $SRC"
-        (cd "$HERE" && scp -q -o BatchMode=yes "${FILES[@]}" "$HOST:.flatstream-deploy/")
+        (cd "$HERE" && scp -q "${OPTS[@]}" "${FILES[@]}" "$HOST:.flatstream-deploy/")
     fi
     as_root "set -e; cd $SRC"'
         changed=
