@@ -99,22 +99,35 @@ def ldrx(w):
     return _ldr_imm(w, 0xF9400000, 8)
 
 
+def sext(v, bits):
+    return v - (1 << bits) if v & (1 << (bits - 1)) else v
+
+
 def cb(w, top):   # top byte: 0x34 cbz w, 0x35 cbnz w, 0xb4 cbz x -> (rt, offset)
     if w >> 24 != top:
         return None
-    imm = (w >> 5) & 0x7FFFF
-    return w & 31, (imm - (1 << 19) if imm & (1 << 18) else imm) * 4
+    return w & 31, sext((w >> 5) & 0x7FFFF, 19) * 4
 
 
 def bl(w):
     if w & 0xFC000000 != 0x94000000:
         return None
-    imm = w & 0x3FFFFFF
-    return (imm - (1 << 26) if imm & (1 << 25) else imm) * 4
+    return sext(w & 0x3FFFFFF, 26) * 4
+
+
+def adrp_page(w, a, rd):
+    """Page that `adrp xRd, page` at address `a` loads, or None if `w` isn't one."""
+    if w & 0x9F00001F != 0x90000000 | rd:
+        return None
+    return (a & ~0xFFF) + (sext(((w >> 5) & 0x7FFFF) << 2 | (w >> 29) & 3, 21) << 12)
 
 
 def branch(src, dst):
     return 0x14000000 | (((dst - src) >> 2) & 0x3FFFFFF)
+
+
+def bl_to(src, dst):
+    return branch(src, dst) | 0x80000000
 
 
 MOVN_W2_MINUS_5000 = 0x128270E2   # mov w2, #-0x1388 (hwcheck result - 5000)
@@ -219,10 +232,6 @@ MOV_W3_9 = 0x52800123             # mov w3, #9 (V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLA
 GROUPS = ('flat', 'cursor', 'encoder')   # independent; flat follows the mode, the fixes are always on
 
 
-def bl_to(src, dst):
-    return 0x94000000 | (((dst - src) >> 2) & 0x3FFFFFF)
-
-
 def plt_stub(data, name):
     """Address of the .plt stub that jumps through `name`'s JUMP_SLOT GOT entry."""
     shoff, = struct.unpack_from('<Q', data, 0x28)
@@ -245,10 +254,9 @@ def plt_stub(data, name):
         raise NeedsPort(f'{name} not imported')
     for a in range(plt[3] + 32, plt[3] + plt[5], 16):   # stubs: adrp x16; ldr x17,[x16,#lo]; ...
         adrp, ldr = struct.unpack_from('<II', data, a)
-        if adrp & 0x9F00001F != 0x90000010 or ldrx(ldr) is None or ldrx(ldr)[:2] != (17, 16):
+        page = adrp_page(adrp, a, 16)
+        if page is None or ldrx(ldr) is None or ldrx(ldr)[:2] != (17, 16):
             continue
-        imm = ((adrp >> 5) & 0x7FFFF) << 2 | (adrp >> 29) & 3
-        page = (a & ~0xFFF) + ((imm - (1 << 21) if imm & (1 << 20) else imm) << 12)
         if page + ldrx(ldr)[2] == got:
             return a
     raise NeedsPort(f'no .plt stub for {name}')
@@ -300,11 +308,7 @@ def find_encoder_sites(data, cave):
     refs = []   # adrp x0, page(s); add x0, x0, #lo12(s)
     for m in re.finditer(re.escape(struct.pack('<I', 0x91000000 | (s & 0xFFF) << 10)), data):
         p = m.start()
-        adrp = w(p - 4) if p % 4 == 0 and p >= 4 else 0
-        if adrp & 0x9F00001F != 0x90000000:
-            continue
-        imm = ((adrp >> 5) & 0x7FFFF) << 2 | (adrp >> 29) & 3
-        if ((p - 4) & ~0xFFF) + ((imm - (1 << 21) if imm & (1 << 20) else imm) << 12) == s & ~0xFFF:
+        if p % 4 == 0 and p >= 4 and adrp_page(w(p - 4), p - 4, 0) == s & ~0xFFF:
             refs.append(p - 4)
     if len(refs) != 1:
         raise NeedsPort(f'V4L2 reinit log referenced {len(refs)} times, want 1')
