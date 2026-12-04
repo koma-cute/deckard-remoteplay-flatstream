@@ -36,16 +36,15 @@ detail: the code paths involved, the instruction shapes, and the code caves.
 ## Requirements
 
 - A Steam Frame running SteamOS. `python3` and `git` ship with it.
-- sudo for the `steamos` user. If you've never set a password, run `passwd` in Konsole
-  first.
-- To install from a PC instead of on the headset: key-based ssh login as `steamos` (see
-  below).
+- Developer mode enabled in the headset's settings, with a password set there. That
+  password is the `steamos` user's: sudo asks for it during the install, and it's also the
+  ssh login for installing from a PC, which developer mode turns on.
 
 ## Install
 
 ### On the headset
 
-In Desktop Mode, open Konsole and run:
+In the Desktop app, open Konsole and run:
 
 ```sh
 git clone <this repository> ~/flatstream
@@ -55,25 +54,17 @@ cd ~/flatstream
 
 ### From a PC over ssh
 
-The installer connects several times and never asks for an ssh password, so set up key
-login first. On the headset, enable sshd if it isn't running yet:
-
 ```sh
-sudo systemctl enable --now sshd
-```
-
-Then, on the PC, copy your key over (this asks for the `steamos` password once) and make
-sure the key is loaded in your ssh agent:
-
-```sh
-ssh-copy-id steamos@<headset address>
-ssh steamos@<headset address> true   # should not ask for a password
 ./install.sh steamos@<headset address>
 ```
 
+It asks for the `steamos` password up to twice: once to log in over ssh (unless you've set
+up key login), and once for sudo on the headset (`--status` doesn't need sudo).
+
 The host argument is any ssh destination. It defaults to `frame`, so a `Host frame` entry in
-`~/.ssh/config` lets you run plain `./install.sh`. Run from a terminal, sudo on the headset
-can ask for the password. Run from another script, it needs passwordless sudo.
+`~/.ssh/config` lets you run plain `./install.sh`. Run without a terminal (from another
+script, or with its output captured), it never prompts: it then needs key login with the key
+in your ssh agent, and passwordless sudo on the headset.
 
 ### What gets installed
 
