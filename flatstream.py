@@ -52,7 +52,8 @@ the encoder-fix cave, which runs the teardown and then VIDIOC_REQBUFS(count 0) o
 output and capture queues, which frees the buffers so S_FMT works.
 
 Caves: the fixes' new code goes in the zero padding after the first PT_LOAD, inside its
-last page, which is already mapped r-x. Each cave is written before the branch to it.
+last page, which is already mapped r-x. Each cave is written before the branch to it, and
+stays when unpatching (see live).
 
 Caveat: with no game window focused, gamescope captures the empty focus of the headset's
 keyboard-focus connector (black with an X cursor) until something is focused.
@@ -424,10 +425,11 @@ def starttime(pid):
 
 def live(proc, flat, fixes):
     """Bring each group in the live Steam to its wanted state: `flat` for the flat gates,
-    `fixes` for cursor and encoder (True patched, False original, None only read).
-    Returns [(group, state, reason)], state patched | stock | partial | needs-port | error.
-    A group's words are all checked before any is written; caves go in before their hook
-    and come out after it."""
+    `fixes` for cursor and encoder (True patched, False stock). Returns
+    [(group, state, reason)], state patched | stock | needs-port | error. A group's words are
+    all checked before any is written. Caves are written before their hook; unpatching
+    restores only the hook and leaves the cave in place, since a Steam thread may still be
+    running in it (waiting on X or an ioctl) and nothing can enter it once the hook is gone."""
     pid, _, base, path = proc
     _, groups = sites_for(path)
     out = []
@@ -441,20 +443,20 @@ def live(proc, flat, fixes):
                 out.append((group, 'needs-port', sites))
                 continue
             want = flat if group == 'flat' else fixes
-            cur = [word(va) for va, _, _ in sites]
+            # Behind a stock hook a cave is unreachable, so whatever is left there (from a
+            # restore, maybe by an older flatstream) is safe to overwrite: check the hook only.
+            hook, hook_orig, _ = sites[-1]
+            check = sites if group == 'flat' or word(hook) != hook_orig else sites[-1:]
             bad = [f'{va:#x} is {c:#010x}, not {o:#010x} or {n:#010x}'
-                   for (va, o, n), c in zip(sites, cur) if c not in (o, n)]
+                   for va, o, n in check if (c := word(va)) not in (o, n)]
             if bad:
                 out.append((group, 'error', f'live word {bad[0]}'))
                 continue
-            if want is not None:
-                for va, o, n in (sites if want else reversed(sites)):
-                    if word(va) != (n if want else o):
-                        mem.seek(base + va)
-                        mem.write(struct.pack('<I', n if want else o))
-                cur = [n if want else o for _, o, n in sites]
-            st = {'patched' if c == n else 'stock' for (_, _, n), c in zip(sites, cur)}
-            out.append((group, st.pop() if len(st) == 1 else 'partial', ''))
+            for va, o, n in sites if want or group == 'flat' else sites[-1:]:
+                if word(va) != (n if want else o):
+                    mem.seek(base + va)
+                    mem.write(struct.pack('<I', n if want else o))
+            out.append((group, 'patched' if want else 'stock', ''))
     return out
 
 
