@@ -27,6 +27,16 @@ the chosen mode, checking every POLL_S seconds. The mode is a flag file in a dir
 steamos user owns, so `on`/`off`/`toggle` need no sudo; they wait for the service to report
 the change in its status file. A mode change affects the next stream start.
 
+Cursor fix (always applied, whatever the mode): Remote Play sends the cursor of the X
+display Steam associates with the focused window. On a gamescope focus change to an app,
+Steam's X event pump (0xe08a48) records the window as living on the *last* Xwayland (:1,
+where games run). The Frame's Desktop app runs KWin on Steam's own :0, so Steam streamed
+:1's idle X cursor instead of KDE's. The load of that last display entry becomes a call to
+a small cave in the zero padding after the first PT_LOAD (same page, already mapped r-x):
+it tries the displays from last to first and takes the first one where
+XGetWindowAttributes finds the window (Steam's ignore-all X error handler is installed
+for the pump), else the last one as before. Games on :1 resolve exactly as stock.
+
 Caveat: with no game window focused, gamescope captures the empty focus of the headset's
 keyboard-focus connector (black with an X cursor) until something is focused.
 
@@ -43,7 +53,7 @@ import sys
 import time
 
 STATE_DIR = '/var/opt/flatstream'
-CACHE = f'{STATE_DIR}/sites.json'    # sha256 -> [[vaddr, original, patched], ...]
+CACHE = f'{STATE_DIR}/sites.json'    # sha256 -> {"gates"|"always": [[vaddr, original, patched], ...]}
 OFF_FLAG = f'{STATE_DIR}/mode/off'   # present = mode off (stock VR view); mode/ is steamos's
 STATUS = '/run/flatstream/status'    # "<on|off> <patched|stock|no-steam|error> detail"
 STEAMUI = '/home/steamos/.local/share/Steam/steamrtarm64/steamui.so'
@@ -152,18 +162,113 @@ def find_sites(data):
     return [(s['site'], w(s['site']), branch(s['site'], s['target'])) for s in (g, desk[0])]
 
 
+# The cave, origin-independent except the bl at CAVE_XGWA_INDEX (filled in per build).
+# In: x1 = &window (map key), x4/w4 = displays count - 1, x5 = displays array (pointers to
+# entries whose first field is the Display*). Out: x4 = chosen entry; x0-x3 preserved.
+#   stp x29,x30,[sp,#-0xf0]!; mov x29,sp; stp x0,x1,[sp,#0x10]; stp x2,x3,[sp,#0x20]
+#   stp x19,x20,[sp,#0x30]; stp x21,x22,[sp,#0x40]; str x23,[sp,#0x50]
+#   mov x19,x5; sxtw x20,w4; mov x23,x20; ldr x21,[x1]
+# loop: ldr x22,[x19,x20,lsl #3]; ldr x0,[x22]; mov x1,x21; add x2,sp,#0x60 (attrs)
+#   bl XGetWindowAttributes; cbnz w0,done; sub x20,x20,#1; tbz x20,#63,loop
+#   ldr x22,[x19,x23,lsl #3]
+# done: mov x4,x22; restore x0-x3, x19-x23; ldp x29,x30,[sp],#0xf0; ret
+CAVE_CODE = bytes.fromhex(
+    'fd7bb1a9fd030091e00701a9e20f02a9f35303a9f55b04a9f72b00f9f30305aa947c4093f70314aa'
+    '350040f9767a74f8c00240f9e10315aae2830191' '1f2003d5' '80000035940600d134ffffb6'
+    '767a77f8e40316aae00741a9e20f42a9f35343a9f55b44a9f72b40f9fd7bcfa8c0035fd6')
+CAVE_XGWA_INDEX = 15
+LDR_X4_X5_W4_SXTW3 = 0xF864D8A4   # ldr x4, [x5, w4, sxtw #3]   (displays[count - 1])
+SUB_W4_W4_1 = 0x51000484
+MOV_W3_1 = 0x52800023
+
+
+def bl_to(src, dst):
+    return 0x94000000 | (((dst - src) >> 2) & 0x3FFFFFF)
+
+
+def plt_stub(data, name):
+    """Address of the .plt stub that jumps through `name`'s JUMP_SLOT GOT entry."""
+    shoff, = struct.unpack_from('<Q', data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 0x3A)
+    secs = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + i * shentsize) for i in range(shnum)]
+    shstr = secs[shstrndx][4]
+    sec = {data[shstr + s[0]:data.index(b'\0', shstr + s[0])].decode(): s for s in secs}
+    rela, plt = sec.get('.rela.plt'), sec.get('.plt')
+    if not rela or not plt:
+        raise NeedsPort('no .rela.plt/.plt')
+    dynsym = secs[rela[6]]
+    dynstr = secs[dynsym[6]][4]
+    got = None
+    for off in range(rela[4], rela[4] + rela[5], 24):
+        r_offset, r_info = struct.unpack_from('<QQ', data, off)
+        st_name, = struct.unpack_from('<I', data, dynsym[4] + (r_info >> 32) * 24)
+        if data[dynstr + st_name:data.index(b'\0', dynstr + st_name)] == name.encode():
+            got = r_offset
+    if got is None:
+        raise NeedsPort(f'{name} not imported')
+    for a in range(plt[3] + 32, plt[3] + plt[5], 16):   # stubs: adrp x16; ldr x17,[x16,#lo]; ...
+        adrp, ldr = struct.unpack_from('<II', data, a)
+        if adrp & 0x9F00001F != 0x90000010 or ldrx(ldr) is None or ldrx(ldr)[:2] != (17, 16):
+            continue
+        imm = ((adrp >> 5) & 0x7FFFF) << 2 | (adrp >> 29) & 3
+        page = (a & ~0xFFF) + ((imm - (1 << 21) if imm & (1 << 20) else imm) << 12)
+        if page + ldrx(ldr)[2] == got:
+            return a
+    raise NeedsPort(f'no .plt stub for {name}')
+
+
+def find_cursor_sites(data, load_end):
+    """Sites for the cursor fix: the cave words (original 0), then the hook. `load_end` is
+    the end of the first PT_LOAD (file offset == vaddr)."""
+    w = lambda a: struct.unpack_from('<I', data, a)[0]
+    hooks = []
+    for m in re.finditer(re.escape(struct.pack('<I', LDR_X4_X5_W4_SXTW3)), data):
+        p = m.start()
+        if p % 4 or p < 28:
+            continue
+        # ... str x4,[sp,#key]; bl <map insert>, preceded by the (any order) set-up of
+        # w4 = [ctx+L+0x10] - 1, x5 = [ctx+L], x0 = ctx+L+0x18 (map), x1 = &window, w3 = 1
+        if w(p + 4) & 0xFFC003FF != 0xF90003E4 or bl(w(p + 8)) is None:
+            continue
+        prev = [w(p - 4 * i) for i in range(1, 8)]
+        x5 = [ldrx(v) for v in prev if ldrx(v) and ldrx(v)[0] == 5]
+        w4 = [v for v in prev if v & 0xFFC0001F == 0xB9400004]                # ldr w4,[xN,#imm]
+        x0 = [v for v in prev if v & 0xFFC0001F == 0x91000000]                # add x0,xN,#imm
+        x1 = [v for v in prev if v & 0xFFE0FFFF == 0xAA0003E1]                # mov x1,xM
+        if len(x5) != 1 or len(w4) != 1 or len(x0) != 1 or len(x1) != 1 or \
+                SUB_W4_W4_1 not in prev or MOV_W3_1 not in prev:
+            continue
+        ctx, lst = x5[0][1], x5[0][2]
+        if (w4[0] >> 5) & 31 != ctx or ((w4[0] >> 10) & 0xFFF) * 4 != lst + 0x10 or \
+                (x0[0] >> 5) & 31 != ctx or (x0[0] >> 10) & 0xFFF != lst + 0x18:
+            continue
+        hooks.append(p)
+    if len(hooks) != 1:
+        raise NeedsPort(f'focus display insert found {len(hooks)} times, want 1')
+    cave = (load_end + 15) & ~15
+    if cave + len(CAVE_CODE) > (load_end + 0xFFF) & ~0xFFF or any(data[cave:cave + len(CAVE_CODE)]):
+        raise NeedsPort(f'no zero padding for the cave at {cave:#x}')
+    code = bytearray(CAVE_CODE)
+    struct.pack_into('<I', code, 4 * CAVE_XGWA_INDEX,
+                     bl_to(cave + 4 * CAVE_XGWA_INDEX, plt_stub(data, 'XGetWindowAttributes')))
+    words = struct.unpack(f'<{len(code) // 4}I', code)
+    return [(cave + 4 * i, 0, v) for i, v in enumerate(words)] + \
+        [(hooks[0], LDR_X4_X5_W4_SXTW3, bl_to(hooks[0], cave))]
+
+
 def check_elf(data):
-    # e_phoff/e_phnum, first PT_LOAD must be offset 0 -> vaddr 0 so file offset == vaddr
+    """Return the end of the first PT_LOAD, which must map offset 0 at vaddr 0 (so file
+    offset == vaddr) with no bss."""
     if data[:5] != b'\x7fELF\x02':
         raise NeedsPort('not an ELF64 file')
     phoff, = struct.unpack_from('<Q', data, 0x20)
     phentsize, phnum = struct.unpack_from('<HH', data, 0x36)
     for i in range(phnum):
-        ptype, _, off, vaddr = struct.unpack_from('<IIQQ', data, phoff + i * phentsize)
+        ptype, _, off, vaddr, _, filesz, memsz = struct.unpack_from('<IIQQQQQ', data, phoff + i * phentsize)
         if ptype == 1:
-            if off or vaddr:
-                raise NeedsPort(f'first PT_LOAD at offset {off:#x} vaddr {vaddr:#x}')
-            return
+            if off or vaddr or filesz != memsz:
+                raise NeedsPort(f'first PT_LOAD at offset {off:#x} vaddr {vaddr:#x} filesz {filesz:#x} memsz {memsz:#x}')
+            return filesz
     raise NeedsPort('no PT_LOAD')
 
 
@@ -174,9 +279,9 @@ def sites_for(path):
         cache = json.load(open(CACHE))
     except (OSError, ValueError):
         cache = {}
-    if sha not in cache:
-        check_elf(data)
-        cache[sha] = find_sites(data)
+    if not isinstance(cache.get(sha), dict):
+        load_end = check_elf(data)
+        cache[sha] = {'gates': find_sites(data), 'always': find_cursor_sites(data, load_end)}
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
             with open(CACHE + '.new', 'w') as f:
@@ -214,26 +319,33 @@ def starttime(pid):
 
 
 def live(proc, want):
-    """want True = patch, False = original, None = only read. Returns [(vaddr, state)]."""
+    """want True = patch gates, False = original gates, None = only read. The cursor fix
+    ('always') is applied in either mode, cave before hook. Returns [(name, state)]."""
     pid, _, base, path = proc
     _, sites = sites_for(path)
     out = []
     with open(f'/proc/{pid}/mem', 'r+b', buffering=0) as mem:
-        for va, orig, new in sites:
-            mem.seek(base + va)
-            cur, = struct.unpack('<I', mem.read(4))
-            if cur not in (orig, new):
-                raise NeedsPort(f'{va:#x}: live word {cur:#010x} is neither {orig:#010x} nor {new:#010x}')
-            if want is not None and cur != (new if want else orig):
+        for group, on in (('always', None if want is None else True), ('gates', want)):
+            states = []
+            for va, orig, new in sites[group]:
                 mem.seek(base + va)
-                mem.write(struct.pack('<I', new if want else orig))
-                cur = new if want else orig
-            out.append((va, 'patched' if cur == new else 'stock'))
+                cur, = struct.unpack('<I', mem.read(4))
+                if cur not in (orig, new):
+                    raise NeedsPort(f'{va:#x}: live word {cur:#010x} is neither {orig:#010x} nor {new:#010x}')
+                if on is not None and cur != (new if on else orig):
+                    mem.seek(base + va)
+                    mem.write(struct.pack('<I', new if on else orig))
+                    cur = new if on else orig
+                states.append((f'{va:#x}', 'patched' if cur == new else 'stock'))
+            if group == 'always':   # one entry for the whole cave + hook
+                st = {s for _, s in states}
+                states = [('cursor', st.pop() if len(st) == 1 else 'partial')]
+            out += states
     return out
 
 
 def fmt(states):
-    return ' '.join(f'{va:#x}={s}' for va, s in states)
+    return ' '.join(f'{name}={s}' for name, s in states)
 
 
 def mode_on():
@@ -303,7 +415,9 @@ def cmd_toggle():
 
 def cmd_check(path):
     sha, sites = sites_for(path)
-    print(f'{path}: {sha[:8]} ' + ' '.join(f'{va:#x}:{o:08x}->{n:08x}' for va, o, n in sites))
+    gates = ' '.join(f'{va:#x}:{o:08x}->{n:08x}' for va, o, n in sites['gates'])
+    *cave, (hva, ho, hn) = sites['always']
+    print(f'{path}: {sha[:8]} {gates} cursor {hva:#x}:{ho:08x}->{hn:08x} cave {cave[0][0]:#x}+{4 * len(cave):#x}')
 
 
 def cmd_watch():
