@@ -1,47 +1,92 @@
 #!/bin/bash
 # Install flatstream on the headset: the patcher in /var/opt/flatstream, its watch service,
-# the steamos-owned mode dir, the "Toggle flat stream" launcher, then check that the
+# the steamos-owned mode dir and the "Toggle flat stream" launcher, then check that the
 # installed steamui.so still has the patch sites. Idempotent; keeps the on/off mode; never
-# restarts Steam.
-#   ./install.sh         from the PC, over ssh frame (needs passwordless sudo there)
-#   ./install.sh local   on the headset itself as steamos; sudo may ask for the password
-# Exit: 0 ok, 3 NEEDS-PORT (steamui.so changed shape), other = failed.
-# Last stdout line is the status detail for ../install.sh.
+# restarts Steam. Re-run it after a SteamOS or Steam client update.
+#
+# Usage:  ./install.sh [--status | --uninstall] [host]
+#   host     "local" runs it on the headset itself, as the steamos user.
+#            Anything else is an ssh destination (default "frame"), logging in as steamos.
+#            sudo asks for the steamos password when run from a terminal.
+#   --status     check the patch sites and show the mode and what the service applied.
+#   --uninstall  stop the service, put the running Steam back to stock and remove
+#                everything this installed.
+# Exit: 0 ok, 3 NEEDS-PORT (a patch's code shape changed in this Steam build; the other
+# patches are still applied), other = failed. The last stdout line is a one-line summary.
 set -euo pipefail
+ACTION=install
+case "${1:-}" in
+    --status) ACTION=status; shift ;;
+    --uninstall) ACTION=uninstall; shift ;;
+    -h | --help) sed -n '7,15p' "$0" | cut -c3-; exit 0 ;;
+    -*) echo "unknown option $1 (try --help)" >&2; exit 2 ;;
+esac
+HOST=${1:-frame}
 HERE=$(cd "$(dirname "$0")" && pwd)
-MODE=${1:-}
+FILES=(flatstream.py flatstream.service flatstream-toggle.desktop)
 
-if [ "$MODE" = local ]; then
+if [ "$HOST" = local ]; then
     printf -v SRC %q "$HERE"
     on_headset() { SUDO=sudo bash -c "$1"; }
+    as_root() { on_headset "$1"; }
 else
-    SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 frame)
     SRC='~/.flatstream-deploy'
-    # BatchMode ssh has no tty to ask for a password on: fail instead
-    on_headset() { "${SSH[@]}" "SUDO='sudo -n'; $1"; }
-    on_headset "mkdir -p $SRC"
-    scp -q -o BatchMode=yes "$HERE/flatstream.py" "$HERE/flatstream.service" "$HERE/flatstream-toggle.desktop" frame:.flatstream-deploy/
-fi
-rc=0
-on_headset "set -e; cd $SRC"'
-    changed=
-    cmp -s flatstream.py /var/opt/flatstream/flatstream || changed=1
-    cmp -s flatstream.service /etc/systemd/system/flatstream.service || changed=1
-    $SUDO install -Dm755 flatstream.py /var/opt/flatstream/flatstream
-    $SUDO install -d -o steamos -g steamos -m755 /var/opt/flatstream/mode
-    $SUDO install -m644 flatstream.service /etc/systemd/system/flatstream.service
-    install -Dm644 flatstream-toggle.desktop ~/.local/share/applications/flatstream-toggle.desktop
-    ! command -v update-desktop-database >/dev/null || update-desktop-database ~/.local/share/applications
-    if [ -n "$changed" ]; then
-        $SUDO systemctl daemon-reload
-        $SUDO systemctl enable flatstream.service
-        $SUDO systemctl restart flatstream.service
+    SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1)
+    on_headset() { "${SSH[@]}" "$HOST" "SUDO='sudo -n'; $1"; }
+    # With a terminal here, the steps that need sudo get a tty so it can ask for the
+    # password; without one (called from another script), sudo must not prompt.
+    if [ -t 0 ]; then
+        as_root() { "${SSH[@]}" -qt "$HOST" "SUDO=sudo; $1"; }
+    else
+        as_root() { on_headset "$1"; }
     fi
-    systemctl is-active -q flatstream.service || { echo "flatstream.service not active"; exit 1; }
-    for _ in $(seq 25); do [ -s /run/flatstream/status ] && break; sleep 0.2; done' || rc=$?
-[ "$MODE" = local ] || "${SSH[@]}" 'rm -r ~/.flatstream-deploy'
-[ $rc -eq 0 ] || exit $rc
-out=$(on_headset '/var/opt/flatstream/flatstream check && /var/opt/flatstream/flatstream status' 2>&1) || rc=$?
+fi
+
+if [ "$ACTION" = uninstall ]; then
+    as_root 'set -e
+        if [ -f /etc/systemd/system/flatstream.service ]; then
+            $SUDO systemctl disable --now flatstream.service
+        fi
+        if [ -x /var/opt/flatstream/flatstream ]; then
+            echo "restore: $($SUDO /var/opt/flatstream/flatstream restore 2>&1)" || true
+        fi
+        $SUDO rm -f /etc/systemd/system/flatstream.service
+        $SUDO systemctl daemon-reload
+        $SUDO rm -rf /var/opt/flatstream
+        rm -f ~/.local/share/applications/flatstream-toggle.desktop
+        ! command -v update-desktop-database >/dev/null || update-desktop-database ~/.local/share/applications
+        echo "flatstream uninstalled"'
+    exit
+fi
+
+rc=0
+if [ "$ACTION" = install ]; then
+    if [ "$HOST" != local ]; then
+        on_headset "mkdir -p $SRC"
+        (cd "$HERE" && scp -q -o BatchMode=yes "${FILES[@]}" "$HOST:.flatstream-deploy/")
+    fi
+    as_root "set -e; cd $SRC"'
+        changed=
+        cmp -s flatstream.py /var/opt/flatstream/flatstream || changed=1
+        cmp -s flatstream.service /etc/systemd/system/flatstream.service || changed=1
+        $SUDO install -Dm755 flatstream.py /var/opt/flatstream/flatstream
+        $SUDO install -d -o steamos -g steamos -m755 /var/opt/flatstream/mode
+        $SUDO install -m644 flatstream.service /etc/systemd/system/flatstream.service
+        install -Dm644 flatstream-toggle.desktop ~/.local/share/applications/flatstream-toggle.desktop
+        ! command -v update-desktop-database >/dev/null || update-desktop-database ~/.local/share/applications
+        if [ -n "$changed" ]; then
+            $SUDO systemctl daemon-reload
+            $SUDO systemctl enable flatstream.service
+            $SUDO systemctl restart flatstream.service
+        fi
+        systemctl is-active -q flatstream.service || { echo "flatstream.service not active"; exit 1; }
+        for _ in $(seq 25); do [ -s /run/flatstream/status ] && break; sleep 0.2; done' || rc=$?
+    [ "$HOST" = local ] || on_headset 'rm -r ~/.flatstream-deploy'
+    [ $rc -eq 0 ] || exit $rc
+fi
+# check's exit code (3 = NEEDS-PORT) is the result; the status still shows what applied
+out=$(on_headset 'rc=0; /var/opt/flatstream/flatstream check || rc=$?
+    /var/opt/flatstream/flatstream status; exit $rc' 2>&1) || rc=$?
 echo "$out"
-[ $rc -eq 0 ] || exit $rc
 echo "$(grep -o '^mode: [a-z]*' <<<"$out"), $(grep '^service:' <<<"$out")"
+exit $rc
