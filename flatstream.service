@@ -1,0 +1,14 @@
+[Unit]
+Description=flatstream: Remote Play streams the flat game capture instead of the VR view
+After=multi-user.target
+
+[Service]
+ExecStart=/usr/bin/python3 /var/opt/flatstream/flatstream watch
+RuntimeDirectory=flatstream
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

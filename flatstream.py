@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""flatstream: make Steam Remote Play on the Steam Frame stream the flat game/desktop
+capture (gamescope's PipeWire node) instead of the VR Headset View.
+
+Why: CGameStreamManager's video-source selector (steamui.so 0xdd6e90 in build sha256
+845c124d...) picks source 4 (VR stream) whenever Steam is in VR mode and a VR stream object
+exists, and either the app is a VR app or the Valve-hardware check (reads
+/proc/device-tree, returns >=5000 on the Frame) passes. There is no setting for it. Both
+selection paths (game process / desktop only) begin with the same gate:
+
+    ldrb wA, [xO, #VRMODE]      ; "Steam is in VR mode"
+    cbz  wA, <non-VR path>
+    ldr  x0, [xO, #VRSTREAM]    ; VR stream object
+    cbz  x0, <non-VR path>
+    ldrb w0, [xO, #ISVRAPP]
+    ...                         ; game path: cbnz w0 / bl hwcheck / mov w2,#-5000
+                                ; desktop path: cbz w0 -> block starting with bl hwcheck
+
+Each first cbz becomes an unconditional b to the same target, so the selector behaves as
+if VR mode were off and falls through to game/desktop capture. The sites are found by that
+instruction shape (not by fixed offsets), so builds that only move code keep working.
+`check` exits 3 when the shape isn't found exactly once per path: re-do the RE.
+
+Patches the live `steam` process through /proc/<pid>/mem; nothing on disk changes and a
+Steam restart starts stock. `watch` (the root systemd service) keeps every Steam process in
+the chosen mode, checking every POLL_S seconds. The mode is a flag file in a directory the
+steamos user owns, so `on`/`off`/`toggle` need no sudo; they wait for the service to report
+the change in its status file. A mode change affects the next stream start.
+
+Caveat: with no game window focused, gamescope captures the empty focus of the headset's
+keyboard-focus connector (black with an X cursor) until something is focused.
+
+usage: flatstream status | on | off | toggle   (as steamos)
+       flatstream check [steamui.so]           (any user)
+       flatstream watch                        (root, the service)
+"""
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+import time
+
+STATE_DIR = '/var/opt/flatstream'
+CACHE = f'{STATE_DIR}/sites.json'    # sha256 -> [[vaddr, original, patched], ...]
+OFF_FLAG = f'{STATE_DIR}/mode/off'   # present = mode off (stock VR view); mode/ is steamos's
+STATUS = '/run/flatstream/status'    # "<on|off> <patched|stock|no-steam|error> detail"
+STEAMUI = '/home/steamos/.local/share/Steam/steamrtarm64/steamui.so'
+POLL_S = 2
+EXIT_NEEDS_PORT = 3
+
+
+class NeedsPort(Exception):
+    pass
+
+
+# --- AArch64 decoding of the few instructions in the gate ---------------------------------
+def _ldr_imm(w, opbits, scale):   # LDRB Wt / LDR Xt, [Xn, #imm] (unsigned offset)
+    if w & 0xFFC00000 != opbits:
+        return None
+    return w & 31, (w >> 5) & 31, ((w >> 10) & 0xFFF) * scale
+
+
+def ldrb(w):
+    return _ldr_imm(w, 0x39400000, 1)
+
+
+def ldrx(w):
+    return _ldr_imm(w, 0xF9400000, 8)
+
+
+def cb(w, top):   # top byte: 0x34 cbz w, 0x35 cbnz w, 0xb4 cbz x -> (rt, offset)
+    if w >> 24 != top:
+        return None
+    imm = (w >> 5) & 0x7FFFF
+    return w & 31, (imm - (1 << 19) if imm & (1 << 18) else imm) * 4
+
+
+def bl(w):
+    if w & 0xFC000000 != 0x94000000:
+        return None
+    imm = w & 0x3FFFFFF
+    return (imm - (1 << 26) if imm & (1 << 25) else imm) * 4
+
+
+def branch(src, dst):
+    return 0x14000000 | (((dst - src) >> 2) & 0x3FFFFFF)
+
+
+MOVN_W2_MINUS_5000 = 0x128270E2   # mov w2, #-0x1388 (hwcheck result - 5000)
+
+
+def word_regex(value, mask):
+    """Regex for one little-endian 4-byte word matching value under mask (lookahead, so
+    overlapping hits are all reported; callers filter 4-byte alignment)."""
+    parts = []
+    for i in range(4):
+        v, m = (value >> 8 * i) & 0xFF, (mask >> 8 * i) & 0xFF
+        ok = [b for b in range(256) if b & m == v & m]
+        parts.append(b'[' + b''.join(b'\\x%02x' % b for b in ok) + b']')
+    return re.compile(b'(?=' + b''.join(parts) + b')', re.DOTALL)
+
+
+def find_sites(data):
+    """Return [(vaddr, original, patched), ...] for the two gates, file offset == vaddr
+    (steamui.so's first PT_LOAD maps offset 0 at vaddr 0, checked by caller)."""
+    w = lambda a: struct.unpack_from('<I', data, a)[0]
+    game = []
+    for m in re.finditer(re.escape(struct.pack('<I', MOVN_W2_MINUS_5000)), data):
+        p = m.start()
+        if p % 4 or p < 28:
+            continue
+        a, c1, l, c3, b, c5, f = (w(p - 28), w(p - 24), w(p - 20), w(p - 16), w(p - 12), w(p - 8), w(p - 4))
+        a, c1, l, c3, b, c5, f = ldrb(a), cb(c1, 0x34), ldrx(l), cb(c3, 0xB4), ldrb(b), cb(c5, 0x35), bl(f)
+        if None in (a, c1, l, c3, b, c5, f):
+            continue
+        if not (c1[0] == a[0] and l[1] == a[1] == b[1] and c3[0] == l[0] and c5[0] == b[0]):
+            continue
+        target = p - 24 + c1[1]
+        if p - 16 + c3[1] != target:
+            continue
+        game.append(dict(site=p - 24, target=target, obj=a[1], vrmode=a[2], vrstream=l[2],
+                         isvrapp=b[2], hwcheck=p - 4 + f))
+    if len(game) != 1:
+        raise NeedsPort(f'game-path gate found {len(game)} times, want 1')
+    g = game[0]
+
+    desk = []
+    first = 0x39400000 | (g['vrmode'] << 10) | (g['obj'] << 5)
+    for m in word_regex(first, 0xFFFFFFE0).finditer(data):
+        q = m.start()
+        if q % 4 or q == g['site'] - 4 or q + 24 > len(data):
+            continue
+        a, c1, l, c3, b, c5 = (ldrb(w(q)), cb(w(q + 4), 0x34), ldrx(w(q + 8)), cb(w(q + 12), 0xB4),
+                               ldrb(w(q + 16)), cb(w(q + 20), 0x34))
+        if None in (a, c1, l, c3, b, c5):
+            continue
+        if not (c1[0] == a[0] and l[1] == b[1] == g['obj'] and l[2] == g['vrstream']
+                and b[2] == g['isvrapp'] and c3[0] == l[0] and c5[0] == b[0]):
+            continue
+        target = q + 4 + c1[1]
+        if q + 12 + c3[1] != target:
+            continue
+        u = q + 20 + c5[1]   # app-not-VR branch: must go straight to the hardware check
+        if not any(bl(w(u + 4 * i)) == g['hwcheck'] - (u + 4 * i) for i in range(4)):
+            continue
+        desk.append(dict(site=q + 4, target=target))
+    if len(desk) != 1:
+        raise NeedsPort(f'desktop-path gate found {len(desk)} times, want 1')
+
+    return [(s['site'], w(s['site']), branch(s['site'], s['target'])) for s in (g, desk[0])]
+
+
+def check_elf(data):
+    # e_phoff/e_phnum, first PT_LOAD must be offset 0 -> vaddr 0 so file offset == vaddr
+    if data[:5] != b'\x7fELF\x02':
+        raise NeedsPort('not an ELF64 file')
+    phoff, = struct.unpack_from('<Q', data, 0x20)
+    phentsize, phnum = struct.unpack_from('<HH', data, 0x36)
+    for i in range(phnum):
+        ptype, _, off, vaddr = struct.unpack_from('<IIQQ', data, phoff + i * phentsize)
+        if ptype == 1:
+            if off or vaddr:
+                raise NeedsPort(f'first PT_LOAD at offset {off:#x} vaddr {vaddr:#x}')
+            return
+    raise NeedsPort('no PT_LOAD')
+
+
+def sites_for(path):
+    data = open(path, 'rb').read()
+    sha = hashlib.sha256(data).hexdigest()
+    try:
+        cache = json.load(open(CACHE))
+    except (OSError, ValueError):
+        cache = {}
+    if sha not in cache:
+        check_elf(data)
+        cache[sha] = find_sites(data)
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(CACHE + '.new', 'w') as f:
+                json.dump(cache, f)
+            os.replace(CACHE + '.new', CACHE)
+        except OSError:
+            pass   # `check` as a user: no cache, still fine
+    return sha, cache[sha]
+
+
+# --- live process ------------------------------------------------------------------------
+def find_steam():
+    """(pid, starttime, base, mapped-file path) of the steam process with steamui.so
+    mapped, or None. The path goes through map_files so a steamui.so replaced on disk by an
+    update is still read as the copy actually mapped."""
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            if open(f'/proc/{pid}/comm').read().strip() != 'steam':
+                continue
+            for line in open(f'/proc/{pid}/maps'):
+                f = line.rstrip('\n').split(maxsplit=5)
+                if len(f) == 6 and f[1] == 'r-xp' and f[2] == '00000000' and \
+                        f[5].split(' (deleted)')[0].endswith('/steamui.so'):
+                    return int(pid), starttime(pid), int(f[0].split('-')[0], 16), f'/proc/{pid}/map_files/{f[0]}'
+        except OSError:
+            pass
+    return None
+
+
+def starttime(pid):
+    try:
+        return int(open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def live(proc, want):
+    """want True = patch, False = original, None = only read. Returns [(vaddr, state)]."""
+    pid, _, base, path = proc
+    _, sites = sites_for(path)
+    out = []
+    with open(f'/proc/{pid}/mem', 'r+b', buffering=0) as mem:
+        for va, orig, new in sites:
+            mem.seek(base + va)
+            cur, = struct.unpack('<I', mem.read(4))
+            if cur not in (orig, new):
+                raise NeedsPort(f'{va:#x}: live word {cur:#010x} is neither {orig:#010x} nor {new:#010x}')
+            if want is not None and cur != (new if want else orig):
+                mem.seek(base + va)
+                mem.write(struct.pack('<I', new if want else orig))
+                cur = new if want else orig
+            out.append((va, 'patched' if cur == new else 'stock'))
+    return out
+
+
+def fmt(states):
+    return ' '.join(f'{va:#x}={s}' for va, s in states)
+
+
+def mode_on():
+    return not os.path.exists(OFF_FLAG)
+
+
+def read_status():
+    try:
+        return open(STATUS).read().strip()
+    except OSError:
+        return ''
+
+
+def write_status(line):
+    with open(STATUS + '.new', 'w') as f:
+        f.write(line + '\n')
+    os.replace(STATUS + '.new', STATUS)
+
+
+# --- commands ----------------------------------------------------------------------------
+def cmd_status():
+    print(f"mode: {'on (flat capture)' if mode_on() else 'off (stock VR Headset View)'}")
+    print(f"service: {read_status() or 'no status (flatstream.service not running?)'}")
+
+
+def cmd_set(on):
+    """Set the mode and wait for the service to apply it. Returns (ok, status line)."""
+    if on:
+        if os.path.exists(OFF_FLAG):
+            os.unlink(OFF_FLAG)
+    else:
+        open(OFF_FLAG, 'w').close()
+    word = 'on' if on else 'off'
+    for _ in range(int(3 * POLL_S / 0.2)):
+        st = read_status()
+        if st.split()[:1] == [word]:
+            return st.split()[1] in ('patched', 'stock', 'no-steam'), st
+        time.sleep(0.2)
+    return False, f'{word} not confirmed: flatstream.service not running? (status: {st or "none"})'
+
+
+VRCMD = '/opt/steamvr/bin/linuxarm64/vrcmd'
+VR_NOTIFY_S = 4
+
+
+def notify(title, body):
+    """Show a SteamVR notification in the headset if SteamVR is up (Steam drops desktop
+    notifications while in VR), plus a desktop one, which the nested KDE desktop shows when
+    the toggle is launched from there. vrcmd keeps the notification only while it runs.
+    Guarded on vrcompositor: an OpenVR client could otherwise start SteamVR."""
+    os.spawnlp(os.P_WAIT, 'notify-send', 'notify-send', '-a', 'flatstream', '-t', '4000', title, body)
+    if os.spawnlp(os.P_WAIT, 'pgrep', 'pgrep', '-x', 'vrcompositor') == 0:
+        os.spawnlp(os.P_WAIT, 'timeout', 'timeout', str(VR_NOTIFY_S), VRCMD, '--notify', f'{title}. {body}')
+
+
+def cmd_toggle():
+    on = not mode_on()
+    ok, st = cmd_set(on)
+    print(st)
+    if ok:
+        notify('Flat stream ON: game capture' if on else 'Flat stream OFF: VR Headset View',
+               'Applies at the next Remote Play stream start.')
+    else:
+        notify('flatstream failed', st)
+    return ok
+
+
+def cmd_check(path):
+    sha, sites = sites_for(path)
+    print(f'{path}: {sha[:8]} ' + ' '.join(f'{va:#x}:{o:08x}->{n:08x}' for va, o, n in sites))
+
+
+def cmd_watch():
+    key = proc = applied = None   # key: (pid, starttime) of the Steam process `proc`
+    last = None
+    while True:
+        want = mode_on()
+        if key is None or starttime(key[0]) != key[1]:
+            proc = find_steam()
+            key = proc[:2] if proc else None
+            applied = None
+        word = 'on' if want else 'off'
+        if proc is None:
+            st = f'{word} no-steam'
+        elif want != applied:
+            try:
+                states = live(proc, want)
+                st = f"{word} {'patched' if want else 'stock'} pid {proc[0]} {fmt(states)}"
+            except (NeedsPort, OSError) as e:   # not retried until the mode or process changes
+                st = f'{word} error pid {proc[0]} NOT applied: {e}'
+            applied = want
+        else:
+            st = last
+        if st != last:
+            print(st, file=sys.stderr if ' error ' in st else sys.stdout, flush=True)
+            write_status(st)
+            last = st
+        time.sleep(POLL_S)
+
+
+def main():
+    cmd, *args = sys.argv[1:] or ['status']
+    try:
+        if cmd == 'status':
+            cmd_status()
+        elif cmd in ('on', 'off'):
+            ok, st = cmd_set(cmd == 'on')
+            print(st)
+            sys.exit(0 if ok else 1)
+        elif cmd == 'toggle':
+            sys.exit(0 if cmd_toggle() else 1)
+        elif cmd == 'check':
+            cmd_check(args[0] if args else STEAMUI)
+        elif cmd == 'watch':
+            cmd_watch()
+        else:
+            sys.exit('usage' + __doc__.rsplit('usage', 1)[1])
+    except NeedsPort as e:
+        print(f'NEEDS-PORT: {e}', file=sys.stderr)
+        sys.exit(EXIT_NEEDS_PORT)
+
+
+if __name__ == '__main__':
+    main()

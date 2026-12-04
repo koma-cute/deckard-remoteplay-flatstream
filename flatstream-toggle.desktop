@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Toggle flat stream
+Comment=Remote Play: switch between streaming the flat game capture and the VR Headset View (flatstream)
+Exec=/var/opt/flatstream/flatstream toggle
+Icon=video-display
+Terminal=false
+Categories=Utility;
